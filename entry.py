@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
 """
-Beat the Slime Mould - Deterministic railway optimizer (v3).
+Beat the Slime Mould - Deterministic railway optimizer (v4).
 
 Design:
-1. 2-edge-connected backbone (cut_off_share == 0.0000 on all peaks):
-   - Builds multiple valid 2-edge-connected candidates meeting TARGET_DETOUR:
-     (a) Population-aware Delaunay triangulation pruned by length-saved per
-         detour-increase ratio, followed by validated 1-for-1 edge swaps.
-     (b) Planarized Delaunay + PCA orthogonal cross + 2-opt TSP pruned with
-         exact peak-bridge checking and Weiszfeld Steiner-node smoothing.
-     (c) Fallback 2-opt TSP + shortcut chords + reverse-delete.
-   - Selects the shortest valid candidate (all peaks 2-edge-connected, exact
-     mean pairwise detour <= TARGET_DETOUR).
+1. Multi-start 2-edge-connected backbone (cut_off_share == 0.0000 on all peaks):
+   - Optimizes four diverse starts within TARGET_DETOUR = 1.345:
+     (a) Delaunay triangulation
+     (b) Population-aware Delaunay triangulation (alpha = 200 km per 100% pop)
+     (c) 2-opt TSP tour
+     (d) Minimum spanning tree
+   - Each start runs ratio reverse-delete (length saved per detour increase),
+     multi-pass 2-opt cycle edge flips, validated 1-for-1 bridge-closing swaps,
+     and perpendicular T-junction edge shortening (strictly keeping all peaks
+     2-edge-connected and exact mean pairwise detour <= TARGET_DETOUR).
+   - Selects the candidate minimizing joint cost (backbone_km - 200 * bb_near).
 2. Population-coverage feeder stage (peak-free spurs keep cut_off_share == 0):
-   - Computes a city-adaptive coverage target from the share of people living
-     in cells with >= 1000 people/km^2, clamped to [0.66, 0.795].
-   - First applies gentle rubber-band bows on backbone edges toward dense
-     uncovered cells when detour stays <= TARGET_DETOUR.
-   - Then grows edge-branched feeder spurs with perpendicular offsets
-     (0, +0.72, -0.72 km) stopping 0.96 km short of target centers to maximize
-     new population covered per km of track.
-   - Final pass post-prunes redundant trailing leaf spurs while preserving
-     target_near + safety margin.
+   - Adaptive target_near = clamp(p_over_1k, 0.66, 0.795), where p_over_1k is
+     the share of population in cells with >= 1,000 people/km^2.
+   - Grows edge-branched feeder spurs with 5 perpendicular offsets
+     (0, +0.45, -0.45, +0.85, -0.85 km) stopping 0.96 km short of target
+     centers, using incremental cell-to-edge distance tracking for speed.
+   - Post-polishes with (1) exact redundant leaf pruning, (2) exact leaf-tip
+     retraction to COVER_R, and (3) safe sibling leaf V-merging when every
+     uniquely covered cell remains within COVER_R.
 """
 import json
 import math
@@ -33,11 +34,12 @@ from scipy.spatial import Delaunay, QhullError, cKDTree
 COVER_R = 1.0
 STOP_R = 0.96
 TARGET_DETOUR = 1.345
-POP_EDGE_BONUS_KM = 60.0
+POP_EDGE_BONUS_KM = 200.0
 MIN_NEAR = 0.66
 MAX_NEAR = 0.795
 MAX_SPUR_STEP_KM = 5.0
 MAX_NODES = 60000
+SPUR_OFFSETS = (0.0, 0.45, -0.45, 0.85, -0.85)
 
 
 def dist_matrix(pts: np.ndarray) -> np.ndarray:
@@ -54,6 +56,23 @@ def seg_dist_sq(px: np.ndarray, py: np.ndarray,
         return (px - x1) ** 2 + (py - y1) ** 2
     t = np.clip(((px - x1) * dx + (py - y1) * dy) / l2, 0.0, 1.0)
     return (px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2
+
+
+def closest_pt_on_seg(px: float, py: float,
+                      ax: float, ay: float, bx: float, by: float):
+    dx = bx - ax
+    dy = by - ay
+    l2 = dx * dx + dy * dy
+    if l2 < 1e-12:
+        return 0.0, ax, ay, math.hypot(px - ax, py - ay)
+    t = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    qx = ax + t * dx
+    qy = ay + t * dy
+    return t, qx, qy, math.hypot(px - qx, py - qy)
 
 
 def seg_pop(ax: float, ay: float, bx: float, by: float,
@@ -138,7 +157,6 @@ def is_peak_2ec(n: int, edges: set[tuple[int, int]], n_peaks: int) -> bool:
     for p in range(n_peaks):
         if len(g[p]) < 2:
             return False
-    # Check all peaks are in the same connected component
     seen = {0}
     st = [0]
     while st:
@@ -149,7 +167,6 @@ def is_peak_2ec(n: int, edges: set[tuple[int, int]], n_peaks: int) -> bool:
                 st.append(v)
     if any(p not in seen for p in range(n_peaks)):
         return False
-    # Check no bridge separates any two peaks
     br, comp, cid = bridges_and_comps(n, edges)
     if not br:
         return True
@@ -162,7 +179,6 @@ def is_peak_2ec(n: int, edges: set[tuple[int, int]], n_peaks: int) -> bool:
     for p in range(n_peaks):
         held[comp[p]] += 1
     root = comp[0]
-    total_held = n_peaks
     order = []
     par = {root: -1}
     st = [root]
@@ -180,27 +196,9 @@ def is_peak_2ec(n: int, edges: set[tuple[int, int]], n_peaks: int) -> bool:
         pu = par[u]
         if pu != -1:
             below[pu] += below[u]
-            if 0 < below[u] < total_held:
+            if 0 < below[u] < n_peaks:
                 return False
     return True
-
-
-def is_connected_all(n: int, edges: set[tuple[int, int]]) -> bool:
-    if n <= 1:
-        return True
-    g = [[] for _ in range(n)]
-    for u, v in edges:
-        g[u].append(v)
-        g[v].append(u)
-    seen = {0}
-    st = [0]
-    while st:
-        u = st.pop()
-        for v in g[u]:
-            if v not in seen:
-                seen.add(v)
-                st.append(v)
-    return len(seen) == n
 
 
 def total_edge_len(nodes: list[list[float]], edges: set[tuple[int, int]]) -> float:
@@ -219,6 +217,14 @@ def peak_detour_val(nodes: list[list[float]], edges: set[tuple[int, int]],
     if not np.isfinite(dp).all():
         return float("inf")
     return float(np.mean(dp[iu] * inv_D))
+
+
+def fast_det_adj(adj: np.ndarray, n_peaks: int, inv_D: np.ndarray, iu):
+    dist = dijkstra(adj, directed=False, indices=list(range(n_peaks)))
+    dp = dist[:, :n_peaks]
+    if not np.isfinite(dp).all():
+        return float("inf"), dist
+    return float(np.mean(dp[iu] * inv_D)), dist
 
 
 def tsp_2opt(D: np.ndarray) -> list[int]:
@@ -267,280 +273,38 @@ def tsp_2opt(D: np.ndarray) -> list[int]:
     return tour
 
 
-def seg_intersect(p1, p2, p3, p4):
-    x1, y1 = p1; x2, y2 = p2; x3, y3 = p3; x4, y4 = p4
-    if max(x1, x2) <= min(x3, x4) + 1e-9 or max(x3, x4) <= min(x1, x2) + 1e-9:
-        return None
-    if max(y1, y2) <= min(y3, y4) + 1e-9 or max(y3, y4) <= min(y1, y2) + 1e-9:
-        return None
-    dx1, dy1 = x2 - x1, y2 - y1
-    dx2, dy2 = x4 - x3, y4 - y3
-    denom = dx1 * dy2 - dy1 * dx2
-    if abs(denom) < 1e-11:
-        return None
-    t = ((x3 - x1) * dy2 - (y3 - y1) * dx2) / denom
-    u = ((x3 - x1) * dy1 - (y3 - y1) * dx1) / denom
-    if 1e-4 < t < 1.0 - 1e-4 and 1e-4 < u < 1.0 - 1e-4:
-        return x1 + t * dx1, y1 + t * dy1
-    return None
-
-
-def planarize(nodes: list[list[float]], edges: set[tuple[int, int]], max_splits: int = 200):
-    nodes = [list(p) for p in nodes]
-    edges = set((min(u, v), max(u, v)) for u, v in edges if u != v)
-    for _ in range(max_splits):
-        elist = sorted(edges)
-        found = None
-        for i in range(len(elist)):
-            a, b = elist[i]
-            pa, pb = nodes[a], nodes[b]
-            for j in range(i + 1, len(elist)):
-                c, d = elist[j]
-                if a == c or a == d or b == c or b == d:
-                    continue
-                res = seg_intersect(pa, pb, nodes[c], nodes[d])
-                if res is not None:
-                    found = ((a, b), (c, d), res[0], res[1])
-                    break
-            if found:
-                break
-        if not found:
-            break
-        (a, b), (c, d), ix, iy = found
-        nid = -1
-        for k, p in enumerate(nodes):
-            if math.hypot(p[0] - ix, p[1] - iy) < 0.02:
-                nid = k
-                break
-        if nid == -1:
-            nid = len(nodes)
-            nodes.append([max(-30.0, min(30.0, ix)), max(-30.0, min(30.0, iy))])
-        edges.discard((a, b))
-        edges.discard((c, d))
-        for u in (a, b, c, d):
-            if u != nid:
-                edges.add((min(u, nid), max(u, nid)))
-    return nodes, edges
-
-
-def compact_graph(nodes: list[list[float]], edges: set[tuple[int, int]], n_peaks: int):
-    for _ in range(len(nodes)):
-        deg = [0] * len(nodes)
-        for u, v in edges:
-            deg[u] += 1
-            deg[v] += 1
-        rm = {i for i in range(n_peaks, len(nodes)) if deg[i] <= 1}
-        if not rm:
-            break
-        edges = {(u, v) for u, v in edges if u not in rm and v not in rm}
-    used = sorted(set(range(n_peaks)) | {u for e in edges for u in e})
-    remap = {old: new for new, old in enumerate(used)}
-    new_nodes = [nodes[i] for i in used]
-    new_edges = {(min(remap[u], remap[v]), max(remap[u], remap[v])) for u, v in edges if u != v}
-    return new_nodes, new_edges
-
-
-def prune_ratio_backbone(nodes: list[list[float]], edges: set[tuple[int, int]],
-                         n_peaks: int, target_detour: float,
-                         D_peak: np.ndarray, inv_D: np.ndarray, iu,
-                         eff_L: dict[tuple[int, int], float] | None = None,
-                         do_swaps: bool = False):
-    nodes = [list(p) for p in nodes]
-    edges = set((min(u, v), max(u, v)) for u, v in edges if u != v)
-    num_pairs = len(iu[0])
-
-    n = len(nodes)
-    adj = np.zeros((n, n), dtype=float)
-    for u, v in edges:
-        L = math.hypot(nodes[u][0] - nodes[v][0], nodes[u][1] - nodes[v][1])
-        adj[u, v] = adj[v, u] = L
-
-    def edge_score_len(e):
-        if eff_L is not None and e in eff_L:
-            return eff_L[e]
-        return adj[e[0], e[1]]
-
-    def calc_det():
-        dist = dijkstra(adj, directed=False, indices=list(range(n_peaks)))
-        dp = dist[:, :n_peaks]
-        return float(np.sum(dp[iu] * inv_D) / num_pairs), dist
-
-    for _ in range(len(edges)):
-        cur_det, dist = calc_det()
-        deg = [0] * n
-        for u, v in edges:
-            deg[u] += 1
-            deg[v] += 1
-        br, _, _ = bridges_and_comps(n, edges)
-
-        cands = []
-        for e in sorted(edges):
-            if e in br:
-                continue
-            u, v = e
-            if u < n_peaks and deg[u] < 3:
-                continue
-            if v < n_peaks and deg[v] < 3:
-                continue
-            cands.append(e)
-        if not cands:
-            break
-
-        # Instant free deletions: edge strictly longer than shortest path between u and v (peak-only graph)
-        if n == n_peaks:
-            zero_cost = [e for e in cands if adj[e[0], e[1]] > dist[e[0], e[1]] + 1e-7]
-            if zero_cost:
-                best_e = max(zero_cost, key=edge_score_len)
-                u, v = best_e
-                edges.remove(best_e)
-                adj[u, v] = adj[v, u] = 0.0
-                continue
-
-        eval_cands = cands if len(cands) <= 45 else sorted(cands, key=lambda e: -edge_score_len(e))[:45]
-        best_score = -1.0
-        best_e = None
-        for u, v in eval_cands:
-            w = adj[u, v]
-            trial = edges - {(u, v)}
-            # For graphs with Steiner nodes, verify exact peak 2EC!
-            if n > n_peaks and not is_peak_2ec(n, trial, n_peaks):
-                continue
-            adj[u, v] = adj[v, u] = 0.0
-            d2 = dijkstra(adj, directed=False, indices=list(range(n_peaks)))
-            dp2 = d2[:, :n_peaks]
-            if np.isfinite(dp2).all():
-                det2 = float(np.sum(dp2[iu] * inv_D) / num_pairs)
-                if det2 <= target_detour:
-                    d_det = max(0.0, det2 - cur_det)
-                    score = edge_score_len((u, v)) / (d_det + 0.0005)
-                    if score > best_score:
-                        best_score = score
-                        best_e = (u, v)
-            adj[u, v] = adj[v, u] = w
-        if best_e is None:
-            break
-        u, v = best_e
-        edges.remove(best_e)
-        adj[u, v] = adj[v, u] = 0.0
-
-    # Validated 1-for-1 swaps (peak-only graphs)
-    if do_swaps and n == n_peaks:
-        for _ in range(40):
-            improved = False
-            for u, v in sorted(edges, key=lambda e: -D_peak[e[0], e[1]]):
-                w_uv = D_peak[u, v]
-                if w_uv < 3.0:
-                    continue
-                trial = edges - {(u, v)}
-                adj[u, v] = adj[v, u] = 0.0
-                br, comp, cid = bridges_and_comps(n, trial)
-                if not br:
-                    if is_peak_2ec(n, trial, n_peaks):
-                        det_t, _ = calc_det()
-                        if det_t <= target_detour:
-                            edges = trial
-                            improved = True
-                            break
-                    adj[u, v] = adj[v, u] = w_uv
-                    continue
-                bt_deg = [0] * cid
-                for a, b in br:
-                    bt_deg[comp[a]] += 1
-                    bt_deg[comp[b]] += 1
-                leaves = [c for c in range(cid) if bt_deg[c] == 1]
-                if len(leaves) == 2:
-                    v1 = [i for i in range(n) if comp[i] == leaves[0]]
-                    v2 = [i for i in range(n) if comp[i] == leaves[1]]
-                    pairs = sorted(((D_peak[a, b], min(a, b), max(a, b)) for a in v1 for b in v2),
-                                   key=lambda x: x[0])
-                    for wf, a, b in pairs:
-                        if wf >= w_uv - 0.05:
-                            break
-                        if (a, b) in trial or (a, b) == (u, v):
-                            continue
-                        cand_e = trial | {(a, b)}
-                        if not is_peak_2ec(n, cand_e, n_peaks):
-                            continue
-                        adj[a, b] = adj[b, a] = wf
-                        det_f, _ = calc_det()
-                        adj[a, b] = adj[b, a] = 0.0
-                        if det_f <= target_detour:
-                            edges = cand_e
-                            adj[a, b] = adj[b, a] = wf
-                            improved = True
-                            break
-                if improved:
-                    break
-                adj[u, v] = adj[v, u] = w_uv
-            if not improved:
-                break
-
-    nodes, edges = compact_graph(nodes, edges, n_peaks)
-    return nodes, edges
-
-
-def weiszfeld_smooth(nodes: list[list[float]], edges: set[tuple[int, int]],
-                     n_peaks: int, target_detour: float,
-                     inv_D: np.ndarray, iu):
-    if len(nodes) <= n_peaks:
-        return nodes
-    nodes = [list(p) for p in nodes]
-    adj_list = [[] for _ in range(len(nodes))]
-    for u, v in edges:
-        adj_list[u].append(v)
-        adj_list[v].append(u)
-
-    for _ in range(25):
-        moved = False
-        for i in range(n_peaks, len(nodes)):
-            nbs = adj_list[i]
-            if len(nbs) < 3:
-                continue
-            ox, oy = nodes[i]
-            nx_s = ny_s = den = 0.0
-            for v in nbs:
-                vx, vy = nodes[v]
-                d = math.hypot(ox - vx, oy - vy)
-                if d > 1e-4:
-                    w = 1.0 / d
-                    nx_s += w * vx
-                    ny_s += w * vy
-                    den += w
-            if den <= 0.0:
-                continue
-            nx_p, ny_p = max(-30.0, min(30.0, nx_s / den)), max(-30.0, min(30.0, ny_s / den))
-            if math.hypot(nx_p - ox, ny_p - oy) < 0.02:
-                continue
-            nodes[i] = [nx_p, ny_p]
-            if peak_detour_val(nodes, edges, n_peaks, inv_D, iu) <= target_detour:
-                moved = True
-            else:
-                nodes[i] = [(ox + nx_p) * 0.5, (oy + ny_p) * 0.5]
-                if peak_detour_val(nodes, edges, n_peaks, inv_D, iu) <= target_detour:
-                    moved = True
-                else:
-                    nodes[i] = [ox, oy]
-        if not moved:
-            break
-    return nodes
-
-
-def tsp_fallback_backbone(peaks: np.ndarray, target_detour: float,
-                          D: np.ndarray, inv_D: np.ndarray, iu):
+def optimize_peak_bb(peaks: np.ndarray, init_edges: set[tuple[int, int]],
+                     target_detour: float, D: np.ndarray, inv_D: np.ndarray, iu,
+                     px: np.ndarray, py: np.ndarray, pw: np.ndarray,
+                     ptree: cKDTree, tot_pop: float, alpha: float = 0.0):
     n = len(peaks)
-    nodes = [[float(x), float(y)] for x, y in peaks]
-    if n <= 2:
-        return nodes, {(0, 1)} if n == 2 else set()
-    tour = tsp_2opt(D)
-    edges = {(min(tour[i], tour[(i + 1) % n]), max(tour[i], tour[(i + 1) % n])) for i in range(n)}
+    num_pairs = len(iu[0])
+    edges = {(min(u, v), max(u, v)) for u, v in init_edges if u != v}
     adj = np.zeros((n, n), dtype=float)
     for u, v in edges:
         adj[u, v] = adj[v, u] = D[u, v]
-    num_pairs = len(iu[0])
 
+    # Ensure all peaks sit inside one 2-edge-connected component
     for _ in range(n * 2):
-        dist = dijkstra(adj, directed=False)
-        cur_det = float(np.sum(dist[iu] * inv_D) / num_pairs)
+        if is_peak_2ec(n, edges, n):
+            break
+        _, comp, _ = bridges_and_comps(n, edges)
+        best = None
+        for u in range(n):
+            for v in range(u + 1, n):
+                if comp[u] != comp[v] and (u, v) not in edges:
+                    w = float(D[u, v])
+                    if best is None or w < best[0]:
+                        best = (w, u, v)
+        if best is None:
+            break
+        _, u, v = best
+        edges.add((u, v))
+        adj[u, v] = adj[v, u] = D[u, v]
+
+    # Lower detour to target_detour using best (detour_reduction / km) chords
+    for _ in range(n * 2):
+        cur_det, dist = fast_det_adj(adj, n, inv_D, iu)
         if cur_det <= target_detour:
             break
         best_gain = -1.0
@@ -550,14 +314,14 @@ def tsp_fallback_backbone(peaks: np.ndarray, target_detour: float,
             for v in range(u + 1, n):
                 if (u, v) in edges:
                     continue
-                w = D[u, v]
-                if w >= dist[u, v] - 1e-6:
+                w = float(D[u, v])
+                if w >= dist[u, v] - 1e-5:
                     continue
                 dv = dist[:, v]
                 cand = np.minimum(dist, np.minimum(du[:, None] + w + dv[None, :],
                                                    dv[:, None] + w + du[None, :]))
                 new_det = float(np.sum(cand[iu] * inv_D) / num_pairs)
-                gain = (cur_det - new_det) / max(w, 0.1)
+                gain = (cur_det - new_det) / max(w, 0.2)
                 if gain > best_gain:
                     best_gain = gain
                     best_e = (u, v)
@@ -567,16 +331,220 @@ def tsp_fallback_backbone(peaks: np.ndarray, target_detour: float,
         edges.add(best_e)
         adj[u, v] = adj[v, u] = D[u, v]
 
-    for u, v in sorted(list(edges), key=lambda e: -D[e[0], e[1]]):
-        trial = edges - {(u, v)}
-        if not is_peak_2ec(n, trial, n):
+    ecov = {}
+    ccnt = None
+    if alpha > 0.0:
+        ccnt = np.zeros(len(pw), dtype=int)
+        for u, v in edges:
+            _, h = seg_pop(float(peaks[u, 0]), float(peaks[u, 1]),
+                           float(peaks[v, 0]), float(peaks[v, 1]), px, py, pw, ptree)
+            ecov[(u, v)] = h
+            if len(h):
+                ccnt[h] += 1
+
+    def prune_pass(use_alpha: float) -> None:
+        nonlocal edges
+        for _ in range(len(edges)):
+            cur_det, dist = fast_det_adj(adj, n, inv_D, iu)
+            deg = [0] * n
+            for u, v in edges:
+                deg[u] += 1
+                deg[v] += 1
+            br, _, _ = bridges_and_comps(n, edges)
+            cands = [e for e in sorted(edges) if e not in br and deg[e[0]] >= 3 and deg[e[1]] >= 3]
+            if not cands:
+                break
+            if use_alpha <= 0.0:
+                free = [e for e in cands if D[e[0], e[1]] > dist[e[0], e[1]] + 1e-7]
+                if free:
+                    be = max(free, key=lambda e: D[e[0], e[1]])
+                    edges.remove(be)
+                    adj[be[0], be[1]] = adj[be[1], be[0]] = 0.0
+                    continue
+            best_sc = -1e12
+            be = None
+            eval_cands = cands if len(cands) <= 45 else sorted(cands, key=lambda e: -D[e[0], e[1]])[:45]
+            for u, v in eval_cands:
+                w = float(D[u, v])
+                net_save = w
+                if use_alpha > 0.0 and (u, v) in ecov:
+                    h = ecov[(u, v)]
+                    if len(h):
+                        uniq_p = float(pw[h[ccnt[h] == 1]].sum()) / tot_pop
+                        net_save = w - use_alpha * uniq_p
+                adj[u, v] = adj[v, u] = 0.0
+                d2, _ = fast_det_adj(adj, n, inv_D, iu)
+                adj[u, v] = adj[v, u] = w
+                if d2 <= target_detour:
+                    sc = net_save / (max(0.0, d2 - cur_det) + 0.0005)
+                    if sc > best_sc:
+                        best_sc = sc
+                        be = (u, v)
+            if be is None:
+                break
+            edges.remove(be)
+            adj[be[0], be[1]] = adj[be[1], be[0]] = 0.0
+            if use_alpha > 0.0 and be in ecov and len(ecov[be]):
+                ccnt[ecov[be]] -= 1
+
+    prune_pass(alpha)
+
+    # Multi-pass local search: 2-opt edge flips and validated 1-for-1 swaps
+    for _ in range(8):
+        improved = False
+        elist = sorted(edges, key=lambda e: -D[e[0], e[1]])
+        for i in range(len(elist)):
+            a, b = elist[i]
+            if (a, b) not in edges:
+                continue
+            dab = float(D[a, b])
+            for j in range(i + 1, len(elist)):
+                c, d = elist[j]
+                if (c, d) not in edges or a == c or a == d or b == c or b == d:
+                    continue
+                cur_pair = dab + float(D[c, d])
+                for (x1, y1), (x2, y2) in (
+                    ((min(a, c), max(a, c)), (min(b, d), max(b, d))),
+                    ((min(a, d), max(a, d)), (min(b, c), max(b, c))),
+                ):
+                    if (x1, y1) in edges or (x2, y2) in edges:
+                        continue
+                    if float(D[x1, y1] + D[x2, y2]) >= cur_pair - 0.05:
+                        continue
+                    trial = (edges - {(a, b), (c, d)}) | {(x1, y1), (x2, y2)}
+                    if not is_peak_2ec(n, trial, n):
+                        continue
+                    adj[a, b] = adj[b, a] = 0.0
+                    adj[c, d] = adj[d, c] = 0.0
+                    adj[x1, y1] = adj[y1, x1] = D[x1, y1]
+                    adj[x2, y2] = adj[y2, x2] = D[x2, y2]
+                    det_t, _ = fast_det_adj(adj, n, inv_D, iu)
+                    if det_t <= target_detour:
+                        edges = trial
+                        improved = True
+                        break
+                    adj[x1, y1] = adj[y1, x1] = 0.0
+                    adj[x2, y2] = adj[y2, x2] = 0.0
+                    adj[a, b] = adj[b, a] = dab
+                    adj[c, d] = adj[d, c] = D[c, d]
+                if improved:
+                    break
+            if improved:
+                break
+        if improved:
+            prune_pass(0.0)
             continue
-        adj[u, v] = adj[v, u] = 0.0
-        dist = dijkstra(adj, directed=False)
-        if float(np.sum(dist[iu] * inv_D) / num_pairs) <= target_detour:
-            edges = trial
-        else:
-            adj[u, v] = adj[v, u] = D[u, v]
+
+        for u, v in sorted(edges, key=lambda e: -D[e[0], e[1]]):
+            w_uv = float(D[u, v])
+            if w_uv < 2.0:
+                continue
+            trial = edges - {(u, v)}
+            adj[u, v] = adj[v, u] = 0.0
+            br, comp, cid = bridges_and_comps(n, trial)
+            if not br:
+                det_t, dist = fast_det_adj(adj, n, inv_D, iu)
+                if det_t <= target_detour and is_peak_2ec(n, trial, n):
+                    edges = trial
+                    improved = True
+                    break
+                cands = sorted(
+                    (float(D[a, b]), a, b)
+                    for a in range(n)
+                    for b in range(a + 1, n)
+                    if (a, b) not in trial and (a, b) != (u, v) and D[a, b] < w_uv - 0.05
+                )
+                checked = 0
+                for wf, a, b in cands:
+                    if wf >= dist[a, b] - 0.05:
+                        continue
+                    checked += 1
+                    if checked > 60:
+                        break
+                    adj[a, b] = adj[b, a] = wf
+                    det_f, _ = fast_det_adj(adj, n, inv_D, iu)
+                    if det_f <= target_detour and is_peak_2ec(n, trial | {(a, b)}, n):
+                        edges = trial | {(a, b)}
+                        improved = True
+                        break
+                    adj[a, b] = adj[b, a] = 0.0
+                if improved:
+                    break
+                adj[u, v] = adj[v, u] = w_uv
+                continue
+            bt_deg = [0] * cid
+            for a, b in br:
+                bt_deg[comp[a]] += 1
+                bt_deg[comp[b]] += 1
+            leaves = [c for c in range(cid) if bt_deg[c] == 1]
+            if len(leaves) == 2:
+                v1 = [i for i in range(n) if comp[i] == leaves[0]]
+                v2 = [i for i in range(n) if comp[i] == leaves[1]]
+                pairs = sorted(((float(D[a, b]), min(a, b), max(a, b)) for a in v1 for b in v2))
+                for wf, a, b in pairs:
+                    if wf >= w_uv - 0.05:
+                        break
+                    if (a, b) in trial or (a, b) == (u, v):
+                        continue
+                    adj[a, b] = adj[b, a] = wf
+                    det_f, _ = fast_det_adj(adj, n, inv_D, iu)
+                    if det_f <= target_detour and is_peak_2ec(n, trial | {(a, b)}, n):
+                        edges = trial | {(a, b)}
+                        improved = True
+                        break
+                    adj[a, b] = adj[b, a] = 0.0
+                if improved:
+                    break
+            adj[u, v] = adj[v, u] = w_uv
+        if improved:
+            prune_pass(0.0)
+            continue
+        break
+
+    return [[float(x), float(y)] for x, y in peaks], edges
+
+
+def tjunction_shorten_backbone(nodes: list[list[float]], edges: set[tuple[int, int]],
+                               n_peaks: int, target_detour: float,
+                               inv_D: np.ndarray, iu):
+    nodes = [list(p) for p in nodes]
+    edges = {(min(u, v), max(u, v)) for u, v in edges if u != v}
+    for _ in range(30):
+        improved = False
+        elist = sorted(edges, key=lambda e: -math.hypot(nodes[e[0]][0] - nodes[e[1]][0],
+                                                        nodes[e[0]][1] - nodes[e[1]][1]))
+        for u, v in elist:
+            w_uv = math.hypot(nodes[u][0] - nodes[v][0], nodes[u][1] - nodes[v][1])
+            if w_uv < 3.0:
+                continue
+            trial_base = edges - {(u, v)}
+            best = None
+            for end in (u, v):
+                ex, ey = nodes[end]
+                for a, b in sorted(trial_base):
+                    if end == a or end == b:
+                        continue
+                    t, qx, qy, d = closest_pt_on_seg(ex, ey, nodes[a][0], nodes[a][1],
+                                                     nodes[b][0], nodes[b][1])
+                    if t < 0.06 or t > 0.94 or d >= w_uv - 0.15 or d < 0.15:
+                        continue
+                    if best is None or d < best[0]:
+                        qid = len(nodes)
+                        tn = list(nodes) + [[max(-30.0, min(30.0, qx)), max(-30.0, min(30.0, qy))]]
+                        te = (trial_base - {(a, b)}) | {
+                            (min(a, qid), max(a, qid)),
+                            (min(b, qid), max(b, qid)),
+                            (min(end, qid), max(end, qid)),
+                        }
+                        if is_peak_2ec(len(tn), te, n_peaks):
+                            if peak_detour_val(tn, te, n_peaks, inv_D, iu) <= target_detour:
+                                best = (d, tn, te)
+            if best is not None:
+                _, nodes, edges = best
+                improved = True
+                break
+        if not improved:
+            break
     return nodes, edges
 
 
@@ -593,299 +561,175 @@ def build_best_backbone(peaks: np.ndarray, ppl: np.ndarray, target_detour: float
     tot_pop = float(pw.sum())
     ptree = cKDTree(ppl[:, :2])
 
-    candidates = []
-
-    # Candidate A: Population-aware Delaunay ratio prune + 1-for-1 swaps
-    del_edges = set()
+    starts = []
     try:
         tri = Delaunay(peaks)
-        for a, b, c in tri.simplices:
-            for u, v in ((int(a), int(b)), (int(b), int(c)), (int(c), int(a))):
-                del_edges.add((min(u, v), max(u, v)))
+        del_e = {
+            (min(int(a), int(b)), max(int(a), int(b)))
+            for s in tri.simplices
+            for a, b in ((s[0], s[1]), (s[1], s[2]), (s[2], s[0]))
+        }
+        starts.append((del_e, 0.0))
+        starts.append((del_e, POP_EDGE_BONUS_KM))
     except QhullError:
-        del_edges = set()
+        pass
 
-    if del_edges:
-        base_nodes = [[float(x), float(y)] for x, y in peaks]
-        eff_L = {}
-        for u, v in del_edges:
-            hw, _ = seg_pop(base_nodes[u][0], base_nodes[u][1],
-                            base_nodes[v][0], base_nodes[v][1], px, py, pw, ptree)
-            eff_L[(u, v)] = max(0.2, float(D[u, v]) - POP_EDGE_BONUS_KM * (hw / tot_pop))
-        nA, eA = prune_ratio_backbone(base_nodes, del_edges, n, target_detour,
-                                      D, inv_D, iu, eff_L=eff_L, do_swaps=True)
-        if is_peak_2ec(len(nA), eA, n) and peak_detour_val(nA, eA, n, inv_D, iu) <= target_detour:
-            candidates.append((total_edge_len(nA, eA), nA, eA))
+    tour = tsp_2opt(D)
+    tsp_e = {(min(tour[i], tour[(i + 1) % n]), max(tour[i], tour[(i + 1) % n])) for i in range(n)}
+    starts.append((tsp_e, 0.0))
 
-        # Candidate B: Planarized Delaunay + PCA cross + 2-opt TSP + Weiszfeld smoothing
-        cross_edges = set(del_edges)
-        centered = peaks - np.mean(peaks, axis=0)
-        cov = centered.T @ centered
-        _, vecs = np.linalg.eigh(cov)
-        for axis in (vecs[:, 0], vecs[:, 1]):
-            proj = centered @ axis
-            perp = np.abs(centered @ np.array([-axis[1], axis[0]]))
-            p_hi = int(np.argmax(proj - 0.5 * perp))
-            p_lo = int(np.argmin(proj + 0.5 * perp))
-            if p_hi != p_lo:
-                cross_edges.add((min(p_lo, p_hi), max(p_lo, p_hi)))
-        tour = tsp_2opt(D)
-        for i in range(n):
-            a, b = tour[i], tour[(i + 1) % n]
-            cross_edges.add((min(a, b), max(a, b)))
-        pn, pe = planarize(base_nodes, cross_edges)
-        # Only run Steiner prune if planarization kept graph compact
-        if len(pn) <= 140:
-            nB, eB = prune_ratio_backbone(pn, pe, n, target_detour, D, inv_D, iu,
-                                          eff_L=None, do_swaps=False)
-            nB = weiszfeld_smooth(nB, eB, n, target_detour, inv_D, iu)
-            if is_peak_2ec(len(nB), eB, n) and peak_detour_val(nB, eB, n, inv_D, iu) <= target_detour:
-                candidates.append((total_edge_len(nB, eB), nB, eB))
+    M = minimum_spanning_tree(D).tocoo()
+    mst_e = {(min(int(a), int(b)), max(int(a), int(b))) for a, b in zip(M.row, M.col)}
+    starts.append((mst_e, 0.0))
 
-    # Candidate C: Guaranteed fallback (2-opt TSP + chords + reverse-delete)
-    nC, eC = tsp_fallback_backbone(peaks, target_detour, D, inv_D, iu)
-    if is_peak_2ec(len(nC), eC, n):
-        candidates.append((total_edge_len(nC, eC), nC, eC))
+    candidates = []
+    for init_e, alpha in starts:
+        bn, be = optimize_peak_bb(peaks, init_e, target_detour, D, inv_D, iu,
+                                  px, py, pw, ptree, tot_pop, alpha=alpha)
+        bn, be = tjunction_shorten_backbone(bn, be, n, target_detour, inv_D, iu)
+        if not is_peak_2ec(len(bn), be, n):
+            continue
+        if peak_detour_val(bn, be, n, inv_D, iu) > target_detour:
+            continue
+        bl = total_edge_len(bn, be)
+        bcov = np.zeros(len(ppl), dtype=bool)
+        for u, v in be:
+            _, h = seg_pop(bn[u][0], bn[u][1], bn[v][0], bn[v][1], px, py, pw, ptree)
+            if len(h):
+                bcov[h] = True
+        bnear = float(pw[bcov].sum() / tot_pop)
+        joint = bl - POP_EDGE_BONUS_KM * bnear
+        candidates.append((joint, bl, bn, be))
 
     if not candidates:
-        return nC, eC
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1], candidates[0][2]
+        return [[float(x), float(y)] for x, y in peaks], tsp_e
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[0][2], candidates[0][3]
 
 
 def adaptive_target_near(pw: np.ndarray) -> float:
     total = float(pw.sum())
-    if total <= 0:
+    if total <= 0.0:
         return MAX_NEAR
     p1k = float(pw[pw >= 1000.0].sum() / total)
     return min(MAX_NEAR, max(MIN_NEAR, p1k))
 
 
-def bow_backbone_and_feed(bb_nodes: list[list[float]], bb_edges: set[tuple[int, int]],
-                          peaks: np.ndarray, ppl: np.ndarray,
-                          target_detour: float, target_near: float):
-    px, py, pw = ppl[:, 0], ppl[:, 1], ppl[:, 2]
+def update_best_for_seg(idx_arr: np.ndarray, px: np.ndarray, py: np.ndarray,
+                        x1: float, y1: float, x2: float, y2: float,
+                        ei: int, best_sd: np.ndarray, best_ei: np.ndarray, best_t: np.ndarray):
+    if len(idx_arr) == 0:
+        return
+    dx = x2 - x1
+    dy = y2 - y1
+    l2 = dx * dx + dy * dy
+    cx = px[idx_arr]
+    cy = py[idx_arr]
+    if l2 < 1e-12:
+        t = np.zeros(len(idx_arr), dtype=float)
+        d = np.hypot(cx - x1, cy - y1)
+    else:
+        t = np.clip(((cx - x1) * dx + (cy - y1) * dy) / l2, 0.0, 1.0)
+        d = np.hypot(cx - (x1 + t * dx), cy - (y1 + t * dy))
+    better = d < best_sd[idx_arr]
+    if better.any():
+        ub = idx_arr[better]
+        best_sd[ub] = d[better]
+        best_ei[ub] = ei
+        best_t[ub] = t[better]
+
+
+def feed_and_polish(bb_nodes: list[list[float]], bb_edges: set[tuple[int, int]],
+                    n_peaks: int, ppl: np.ndarray, target_near: float):
+    px = ppl[:, 0]
+    py = ppl[:, 1]
+    pw = ppl[:, 2]
     total_pop = float(pw.sum())
-    n_peaks = len(peaks)
+    n_ppl = len(ppl)
     ptree = cKDTree(ppl[:, :2])
 
     nodes = [list(p) for p in bb_nodes]
-    edges = [(int(u), int(v), True) for u, v in sorted(bb_edges)]
+    edges = [(int(u), int(v)) for u, v in sorted(bb_edges)]
 
-    covered = np.zeros(len(ppl), dtype=bool)
-    for u, v, _ in edges:
+    covered = np.zeros(n_ppl, dtype=bool)
+    for u, v in edges:
         _, h = seg_pop(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, ptree)
         if len(h):
             covered[h] = True
     cur_near = float(pw[covered].sum() / total_pop)
 
-    D_peak = dist_matrix(peaks)
-    iu = np.triu_indices(n_peaks, k=1)
-    inv_D = 1.0 / np.maximum(D_peak[iu], 1e-9)
+    # Initial exact nearest-edge assignment for every cell
+    ax = np.array([nodes[u][0] for u, v in edges], dtype=float)
+    ay = np.array([nodes[u][1] for u, v in edges], dtype=float)
+    bx = np.array([nodes[v][0] for u, v in edges], dtype=float)
+    by = np.array([nodes[v][1] for u, v in edges], dtype=float)
+    dx = bx - ax
+    dy = by - ay
+    el2 = dx * dx + dy * dy
 
-    def current_bb_detour():
-        bb_e = {(min(u, v), max(u, v)) for u, v, is_bb in edges if is_bb}
-        return peak_detour_val(nodes, bb_e, n_peaks, inv_D, iu)
+    best_sd = np.full(n_ppl, 1e9, dtype=float)
+    best_ei = np.zeros(n_ppl, dtype=int)
+    best_t = np.zeros(n_ppl, dtype=float)
+    for start in range(0, n_ppl, 1000):
+        s = slice(start, min(n_ppl, start + 1000))
+        cx_ = px[s, None]
+        cy_ = py[s, None]
+        t_ = np.clip(((cx_ - ax[None, :]) * dx[None, :] + (cy_ - ay[None, :]) * dy[None, :]) /
+                     np.maximum(el2[None, :], 1e-12), 0.0, 1.0)
+        d_ = np.hypot(cx_ - (ax[None, :] + t_ * dx[None, :]),
+                      cy_ - (ay[None, :] + t_ * dy[None, :]))
+        mi = np.argmin(d_, axis=1)
+        ar = np.arange(len(mi))
+        best_sd[s] = d_[ar, mi]
+        best_ei[s] = mi
+        best_t[s] = t_[ar, mi]
 
-    # Phase 1: gentle rubber-band bows on backbone edges toward dense uncovered cells
-    cur_det = current_bb_detour() if n_peaks >= 2 else 1.0
-    for _ in range(40):
-        if cur_near >= target_near or cur_det >= target_detour - 0.003 or len(nodes) >= MAX_NODES - 500:
-            break
-        unc_idx = np.flatnonzero(~covered)
-        if len(unc_idx) == 0:
-            break
-        bb_idxs = [i for i, (_, _, is_bb) in enumerate(edges) if is_bb]
-        if not bb_idxs:
-            break
-        ax = np.array([nodes[edges[i][0]][0] for i in bb_idxs])
-        ay = np.array([nodes[edges[i][0]][1] for i in bb_idxs])
-        bx = np.array([nodes[edges[i][1]][0] for i in bb_idxs])
-        by = np.array([nodes[edges[i][1]][1] for i in bb_idxs])
-        dx = bx - ax
-        dy = by - ay
-        el2 = dx * dx + dy * dy
-        el = np.sqrt(el2)
-
-        ux = px[unc_idx]
-        uy = py[unc_idx]
-        uw = pw[unc_idx]
-        best_sd = np.full(len(unc_idx), 1e9)
-        best_pos = np.zeros(len(unc_idx), dtype=int)
-        best_t = np.zeros(len(unc_idx))
-        for start in range(0, len(unc_idx), 1000):
-            s = slice(start, min(len(unc_idx), start + 1000))
-            cx_ = ux[s, None]
-            cy_ = uy[s, None]
-            t_ = np.clip(((cx_ - ax[None, :]) * dx[None, :] + (cy_ - ay[None, :]) * dy[None, :]) /
-                         np.maximum(el2[None, :], 1e-12), 0.0, 1.0)
-            d_ = np.hypot(cx_ - (ax[None, :] + t_ * dx[None, :]),
-                          cy_ - (ay[None, :] + t_ * dy[None, :]))
-            mi = np.argmin(d_, axis=1)
-            ar = np.arange(len(mi))
-            best_sd[s] = d_[ar, mi]
-            best_pos[s] = mi
-            best_t[s] = t_[ar, mi]
-
-        mask = (best_sd > COVER_R + 0.05) & (best_sd <= 4.5) & (best_t >= 0.12) & (best_t <= 0.88)
-        if not mask.any():
-            break
-        m_idx = np.flatnonzero(mask)
-        prio = uw[m_idx] / np.maximum(best_sd[m_idx] - STOP_R, 0.2)
-        k = min(60, len(m_idx))
-        pick = m_idx[np.argpartition(-prio, k - 1)[:k]]
-
-        best_ratio = 0.0
-        best_bow = None
-        for loc in pick:
-            ci = int(unc_idx[loc])
-            pos = int(best_pos[loc])
-            ei = bb_idxs[pos]
-            L_e = float(el[pos])
-            if L_e < 1.8:
-                continue
-            d_seg = float(best_sd[loc])
-            t_e = float(best_t[loc])
-            x1, y1 = float(ax[pos]), float(ay[pos])
-            x2, y2 = float(bx[pos]), float(by[pos])
-            proj_x = x1 + t_e * (x2 - x1)
-            proj_y = y1 + t_e * (y2 - y1)
-            pull = max(0.15, d_seg - 0.94)
-            qx = max(-29.99, min(29.99, proj_x + (px[ci] - proj_x) / d_seg * pull))
-            qy = max(-29.99, min(29.99, proj_y + (py[ci] - proj_y) / d_seg * pull))
-            extra = math.hypot(qx - x1, qy - y1) + math.hypot(x2 - qx, y2 - qy) - L_e
-            if extra < 0.04 or extra > 2.5:
-                continue
-            _, h1 = seg_pop(x1, y1, qx, qy, px, py, pw, ptree, covered)
-            _, h2 = seg_pop(qx, qy, x2, y2, px, py, pw, ptree, covered)
-            if not (len(h1) or len(h2)):
-                continue
-            hu = np.unique(np.concatenate([h1, h2]))
-            hw = float(pw[hu].sum())
-            ratio = hw / extra
-            # Only take high-leverage bends (saves way more track than a spur)
-            if ratio > best_ratio and ratio > 6000.0:
-                best_ratio = ratio
-                best_bow = (ei, qx, qy, hu)
-
-        if best_bow is None:
-            break
-        ei, qx, qy, hu = best_bow
-        u, v, is_bb = edges[ei]
-        old_e = edges[ei]
-        qid = len(nodes)
-        nodes.append([qx, qy])
-        edges[ei] = (u, qid, is_bb)
-        edges.append((qid, v, is_bb))
-        nd = current_bb_detour()
-        if nd > target_detour:
-            edges[ei] = old_e
-            edges.pop()
-            nodes.pop()
-            break
-        cur_det = nd
-        # Exact coverage refresh around bowed segment
-        x1, y1 = nodes[u]
-        x2, y2 = nodes[v]
-        ids = ptree.query_ball_point([(x1 + x2) * 0.5, (y1 + y2) * 0.5],
-                                     math.hypot(x2 - x1, y2 - y1) * 0.5 + math.hypot(qx - x1, qy - y1) + COVER_R + 0.1)
-        covered[hu] = True
-        if ids:
-            ia = np.asarray(ids, dtype=int)
-            d_old = seg_dist_sq(px[ia], py[ia], x1, y1, x2, y2)
-            lost_cands = ia[covered[ia] & (d_old <= COVER_R * COVER_R)]
-            if len(lost_cands) > 0:
-                d1 = seg_dist_sq(px[lost_cands], py[lost_cands], x1, y1, qx, qy)
-                d2 = seg_dist_sq(px[lost_cands], py[lost_cands], qx, qy, x2, y2)
-                drop = lost_cands[~((d1 <= COVER_R * COVER_R) | (d2 <= COVER_R * COVER_R))]
-                for c_idx in drop:
-                    cx0, cy0 = px[c_idx], py[c_idx]
-                    keep = False
-                    for uu, vv, _ in edges:
-                        if seg_dist_sq(np.array([cx0]), np.array([cy0]),
-                                       nodes[uu][0], nodes[uu][1],
-                                       nodes[vv][0], nodes[vv][1])[0] <= COVER_R * COVER_R:
-                            keep = True
-                            break
-                    if not keep:
-                        covered[c_idx] = False
-        cur_near = float(pw[covered].sum() / total_pop)
-
-    # Phase 2: edge-branched perpendicular-offset feeder spurs (peak-free => cut_off_share == 0)
-    # Keep track of active edge array incrementally for speed!
-    ax_l = [nodes[u][0] for u, v, _ in edges]
-    ay_l = [nodes[u][1] for u, v, _ in edges]
-    bx_l = [nodes[v][0] for u, v, _ in edges]
-    by_l = [nodes[v][1] for u, v, _ in edges]
-
-    for _ in range(2200):
+    # Incremental edge-branched spur growth (exact distance updates on new/split segments only!)
+    for _ in range(2500):
         if cur_near >= target_near or len(nodes) >= MAX_NODES - 4:
             break
         unc_idx = np.flatnonzero(~covered)
         if len(unc_idx) == 0:
             break
 
-        ax = np.asarray(ax_l, dtype=float)
-        ay = np.asarray(ay_l, dtype=float)
-        bx = np.asarray(bx_l, dtype=float)
-        by = np.asarray(by_l, dtype=float)
-        dx = bx - ax
-        dy = by - ay
-        el2 = dx * dx + dy * dy
-
-        ux = px[unc_idx]
-        uy = py[unc_idx]
+        ud = best_sd[unc_idx]
         uw = pw[unc_idx]
-        best_sd = np.full(len(unc_idx), 1e9)
-        best_ei = np.zeros(len(unc_idx), dtype=int)
-        best_t = np.zeros(len(unc_idx))
-        for start in range(0, len(unc_idx), 1000):
-            s = slice(start, min(len(unc_idx), start + 1000))
-            cx_ = ux[s, None]
-            cy_ = uy[s, None]
-            t_ = np.clip(((cx_ - ax[None, :]) * dx[None, :] + (cy_ - ay[None, :]) * dy[None, :]) /
-                         np.maximum(el2[None, :], 1e-12), 0.0, 1.0)
-            d_ = np.hypot(cx_ - (ax[None, :] + t_ * dx[None, :]),
-                          cy_ - (ay[None, :] + t_ * dy[None, :]))
-            mi = np.argmin(d_, axis=1)
-            ar = np.arange(len(mi))
-            best_sd[s] = d_[ar, mi]
-            best_ei[s] = mi
-            best_t[s] = t_[ar, mi]
-
-        eff = np.maximum(best_sd - STOP_R, 0.15)
+        eff = np.maximum(ud - STOP_R, 0.15)
         prio = uw / eff
         k1 = min(140, len(unc_idx))
         top1 = np.argpartition(-prio, k1 - 1)[:k1]
         k2 = min(40, len(unc_idx))
         top2 = np.argpartition(-uw, k2 - 1)[:k2]
-        cand_local = np.unique(np.concatenate([top1, top2]))
+        cand_cells = unc_idx[np.unique(np.concatenate([top1, top2]))]
 
         best_ratio = -1.0
         best_spur = None
-        for loc in cand_local:
-            ci = int(unc_idx[loc])
-            tx, ty = float(px[ci]), float(py[ci])
-            ei = int(best_ei[loc])
-            d_seg = float(best_sd[loc])
-            t_e = float(best_t[loc])
+        for ci in cand_cells:
+            tx = float(px[ci])
+            ty = float(py[ci])
+            ei = int(best_ei[ci])
+            d_seg = float(best_sd[ci])
+            t_e = float(best_t[ci])
             if d_seg <= COVER_R + 1e-5:
                 continue
-            sx = float(ax[ei] + t_e * dx[ei])
-            sy = float(ay[ei] + t_e * dy[ei])
+            u, v = edges[ei]
+            x1, y1 = nodes[u]
+            x2, y2 = nodes[v]
+            sx = x1 + t_e * (x2 - x1)
+            sy = y1 + t_e * (y2 - y1)
             seg_len = min(MAX_SPUR_STEP_KM, max(0.10, d_seg - STOP_R))
             ux_d = (tx - sx) / d_seg
             uy_d = (ty - sy) / d_seg
             px_d = -uy_d
             py_d = ux_d
-            for off in (0.0, 0.72, -0.72):
+            for off in SPUR_OFFSETS:
                 ex = max(-29.99, min(29.99, sx + ux_d * seg_len + px_d * off))
                 ey = max(-29.99, min(29.99, sy + uy_d * seg_len + py_d * off))
                 rl = math.hypot(ex - sx, ey - sy)
                 if rl < 0.05:
                     continue
                 hw, hit = seg_pop(sx, sy, ex, ey, px, py, pw, ptree, covered)
-                if hw <= 0:
+                if hw <= 0.0:
                     continue
                 ratio = hw / rl
                 if ratio > best_ratio:
@@ -894,8 +738,9 @@ def bow_backbone_and_feed(bb_nodes: list[list[float]], bb_edges: set[tuple[int, 
 
         if best_spur is None:
             break
+
         ei, t_e, sx, sy, ex, ey, hit = best_spur
-        u, v, is_bb = edges[ei]
+        u, v = edges[ei]
         if t_e < 0.03:
             aid = u
         elif t_e > 0.97:
@@ -903,25 +748,224 @@ def bow_backbone_and_feed(bb_nodes: list[list[float]], bb_edges: set[tuple[int, 
         else:
             aid = len(nodes)
             nodes.append([sx, sy])
-            edges[ei] = (u, aid, is_bb)
-            bx_l[ei] = sx
-            by_l[ei] = sy
-            edges.append((aid, v, is_bb))
-            ax_l.append(sx)
-            ay_l.append(sy)
-            bx_l.append(nodes[v][0])
-            by_l.append(nodes[v][1])
+            split_idx = len(edges)
+            edges[ei] = (u, aid)
+            edges.append((aid, v))
+            # Remap cells that were attached to edge ei onto the exact sub-edge
+            affected = np.flatnonzero((best_ei == ei) & (~covered))
+            if len(affected) > 0:
+                t_aff = best_t[affected]
+                left_mask = t_aff <= t_e
+                if left_mask.any():
+                    la = affected[left_mask]
+                    best_t[la] = np.clip(t_aff[left_mask] / max(t_e, 1e-12), 0.0, 1.0)
+                if (~left_mask).any():
+                    ra = affected[~left_mask]
+                    best_ei[ra] = split_idx
+                    best_t[ra] = np.clip((t_aff[~left_mask] - t_e) / max(1.0 - t_e, 1e-12), 0.0, 1.0)
+
         eid = len(nodes)
         nodes.append([ex, ey])
-        edges.append((aid, eid, False))
-        ax_l.append(nodes[aid][0])
-        ay_l.append(nodes[aid][1])
-        bx_l.append(ex)
-        by_l.append(ey)
+        new_ei = len(edges)
+        edges.append((aid, eid))
         covered[hit] = True
         cur_near = float(pw[covered].sum() / total_pop)
 
-    return nodes, [(u, v) for u, v, _ in edges]
+        # Incrementally update nearest-edge info for remaining uncovered cells near new spur
+        ax_n, ay_n = nodes[aid]
+        rl = math.hypot(ex - ax_n, ey - ay_n)
+        upd_ids = ptree.query_ball_point([(ax_n + ex) * 0.5, (ay_n + ey) * 0.5],
+                                         rl * 0.5 + 15.0)
+        if upd_ids:
+            ua = np.asarray(upd_ids, dtype=int)
+            ua = ua[~covered[ua]]
+            update_best_for_seg(ua, px, py, ax_n, ay_n, ex, ey, new_ei,
+                                best_sd, best_ei, best_t)
+
+    # Post-polish 1: Exact redundant leaf pruning (keep cur_near >= target_near)
+    fe_set = {(min(u, v), max(u, v)) for u, v in edges if u != v}
+    ccnt = np.zeros(n_ppl, dtype=int)
+    ecov = {}
+    for u, v in fe_set:
+        _, h = seg_pop(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, ptree)
+        ecov[(u, v)] = h
+        if len(h):
+            ccnt[h] += 1
+    cur_pop = float(pw[ccnt > 0].sum())
+    target_pop = target_near * total_pop
+
+    for _ in range(len(fe_set)):
+        deg = [0] * len(nodes)
+        for u, v in fe_set:
+            deg[u] += 1
+            deg[v] += 1
+        leaves = []
+        for u, v in fe_set:
+            if u >= n_peaks and deg[u] == 1:
+                leaves.append((u, v, (u, v)))
+            elif v >= n_peaks and deg[v] == 1:
+                leaves.append((v, u, (u, v)))
+        if not leaves:
+            break
+        best_rm = None
+        best_val = 1e18
+        for tip, par, e in leaves:
+            L = math.hypot(nodes[tip][0] - nodes[par][0], nodes[tip][1] - nodes[par][1])
+            h = ecov[e]
+            lost = float(pw[h[ccnt[h] == 1]].sum()) if len(h) else 0.0
+            if cur_pop - lost >= target_pop:
+                val = lost / max(L, 0.01)
+                if val < best_val:
+                    best_val = val
+                    best_rm = (e, lost, h)
+        if best_rm is None:
+            break
+        e, lost, h = best_rm
+        fe_set.remove(e)
+        if len(h):
+            ccnt[h] -= 1
+        cur_pop -= lost
+
+    # Post-polish 2: Exact leaf-tip retraction (pull every peak-free tip back to COVER_R)
+    deg = [0] * len(nodes)
+    for u, v in fe_set:
+        deg[u] += 1
+        deg[v] += 1
+    for u, v in list(fe_set):
+        if u >= n_peaks and deg[u] == 1:
+            tip, par = u, v
+        elif v >= n_peaks and deg[v] == 1:
+            tip, par = v, u
+        else:
+            continue
+        h = ecov[(u, v)]
+        uniq = h[ccnt[h] == 1] if len(h) else np.empty(0, dtype=int)
+        if len(uniq) == 0:
+            continue
+        ax0, ay0 = nodes[par]
+        bx0, by0 = nodes[tip]
+        dx0 = bx0 - ax0
+        dy0 = by0 - ay0
+        if math.hypot(dx0, dy0) < 0.06:
+            continue
+        lo, hi = 0.0, 1.0
+        for _ in range(14):
+            mid = (lo + hi) * 0.5
+            mx = ax0 + mid * dx0
+            my = ay0 + mid * dy0
+            d2 = seg_dist_sq(px[uniq], py[uniq], ax0, ay0, mx, my)
+            if (d2 <= COVER_R * COVER_R - 1e-5).all():
+                hi = mid
+            else:
+                lo = mid
+        if hi < 0.99:
+            nodes[tip] = [ax0 + hi * dx0, ay0 + hi * dy0]
+
+    # Post-polish 3: Safe sibling leaf V-merge (collapse 2 leaves at same parent if shorter & exact!)
+    for _ in range(len(fe_set)):
+        deg = [0] * len(nodes)
+        kids: dict[int, list[tuple[int, tuple[int, int]]]] = {}
+        for u, v in fe_set:
+            deg[u] += 1
+            deg[v] += 1
+        for u, v in fe_set:
+            if u >= n_peaks and deg[u] == 1:
+                kids.setdefault(v, []).append((u, (u, v)))
+            elif v >= n_peaks and deg[v] == 1:
+                kids.setdefault(u, []).append((v, (u, v)))
+        merged = False
+        for par in sorted(kids.keys()):
+            lst = kids[par]
+            if len(lst) < 2:
+                continue
+            px0, py0 = nodes[par]
+            for i in range(len(lst)):
+                t1, e1 = lst[i]
+                for j in range(i + 1, len(lst)):
+                    t2, e2 = lst[j]
+                    x1, y1 = nodes[t1]
+                    x2, y2 = nodes[t2]
+                    L1 = math.hypot(x1 - px0, y1 - py0)
+                    L2 = math.hypot(x2 - px0, y2 - py0)
+                    old_L = L1 + L2
+                    if old_L < 0.25:
+                        continue
+                    # Only test narrow V pairs (< 110 deg)
+                    if L1 > 1e-5 and L2 > 1e-5:
+                        cos_a = ((x1 - px0) * (x2 - px0) + (y1 - py0) * (y2 - py0)) / (L1 * L2)
+                        if cos_a < -0.34:
+                            continue
+                    # Uniquely covered cells of e1 U e2 (counting cells covered ONLY by e1 and/or e2)
+                    h1 = ecov[e1]
+                    h2 = ecov[e2]
+                    hu = np.unique(np.concatenate([h1, h2])) if (len(h1) or len(h2)) else np.empty(0, int)
+                    if len(hu) == 0:
+                        continue
+                    # Compute coverage count excluding e1 and e2
+                    sub_cnt = ccnt[hu].copy()
+                    if len(h1):
+                        pos1 = np.searchsorted(hu, h1)
+                        sub_cnt[pos1] -= 1
+                    if len(h2):
+                        pos2 = np.searchsorted(hu, h2)
+                        sub_cnt[pos2] -= 1
+                    uniq = hu[sub_cnt == 0]
+                    if len(uniq) == 0:
+                        continue
+                    # Try merged direction = average tip vector, scaled to keep all uniq inside COVER_R
+                    mx = 0.5 * (x1 + x2)
+                    my = 0.5 * (y1 + y2)
+                    dm = math.hypot(mx - px0, my - py0)
+                    if dm < 1e-4:
+                        continue
+                    ux_m = (mx - px0) / dm
+                    uy_m = (my - py0) / dm
+                    # Test max reach needed along direction (ux_m, uy_m)
+                    rx = px[uniq] - px0
+                    ry = py[uniq] - py0
+                    perp = np.abs(rx * (-uy_m) + ry * ux_m)
+                    if (perp > COVER_R - 1e-4).any():
+                        continue
+                    along = rx * ux_m + ry * uy_m
+                    req = np.maximum(0.0, along - np.sqrt(np.maximum(0.0, (COVER_R - 1e-4) ** 2 - perp ** 2)))
+                    new_L = float(np.max(req))
+                    if new_L < old_L - 0.05:
+                        nx_m = max(-29.99, min(29.99, px0 + ux_m * new_L))
+                        ny_m = max(-29.99, min(29.99, py0 + uy_m * new_L))
+                        real_new_L = math.hypot(nx_m - px0, ny_m - py0)
+                        if real_new_L < old_L - 0.05:
+                            # Double check exact coverage of uniq
+                            d2 = seg_dist_sq(px[uniq], py[uniq], px0, py0, nx_m, ny_m)
+                            if (d2 <= COVER_R * COVER_R - 1e-5).all():
+                                # Commit merge!
+                                if len(h1):
+                                    ccnt[h1] -= 1
+                                if len(h2):
+                                    ccnt[h2] -= 1
+                                fe_set.remove(e1)
+                                fe_set.remove(e2)
+                                nodes[t1] = [nx_m, ny_m]
+                                ne = (min(par, t1), max(par, t1))
+                                fe_set.add(ne)
+                                _, h_new = seg_pop(px0, py0, nx_m, ny_m, px, py, pw, ptree)
+                                ecov[ne] = h_new
+                                if len(h_new):
+                                    ccnt[h_new] += 1
+                                merged = True
+                                break
+                if merged:
+                    break
+            if merged:
+                break
+        if not merged:
+            break
+
+    # Compact unused nodes cleanly
+    used = sorted(set(range(n_peaks)) | {u for e in fe_set for u in e})
+    remap = {old: new for new, old in enumerate(used)}
+    out_nodes = [nodes[i] for i in used]
+    out_edges = [(remap[u], remap[v]) for u, v in sorted(fe_set)]
+    return out_nodes, out_edges
 
 
 def solve(city: dict, target_detour: float = TARGET_DETOUR) -> dict:
@@ -931,10 +975,8 @@ def solve(city: dict, target_detour: float = TARGET_DETOUR) -> dict:
 
     target_near = adaptive_target_near(ppl[:, 2])
     bb_nodes, bb_edges = build_best_backbone(peaks, ppl, target_detour)
-    nodes, edges = bow_backbone_and_feed(bb_nodes, bb_edges, peaks, ppl,
-                                         target_detour, target_near)
+    nodes, edges = feed_and_polish(bb_nodes, bb_edges, n_peaks, ppl, target_near)
 
-    # Guarantee exact peak coordinates and bounds
     out_nodes = []
     for i, (x, y) in enumerate(nodes):
         if i < n_peaks:
@@ -942,7 +984,6 @@ def solve(city: dict, target_detour: float = TARGET_DETOUR) -> dict:
         else:
             out_nodes.append([round(max(-30.0, min(30.0, float(x))), 5),
                               round(max(-30.0, min(30.0, float(y))), 5)])
-    # Deduplicate self-loops and parallel edges deterministically
     seen = set()
     out_links = []
     for u, v in edges:
